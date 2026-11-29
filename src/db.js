@@ -29,6 +29,9 @@ const MIGRATIONS = [[
   `CREATE INDEX idx_demo_expiry ON demo_accounts(expires_at)`,
   `CREATE TABLE rate_limits(key TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL)`,
   `CREATE TABLE account_deletions(ref_hash TEXT NOT NULL, deleted_at INTEGER NOT NULL)`,
+], [
+  `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','creator'))`,
+  `CREATE UNIQUE INDEX idx_users_single_creator ON users(role) WHERE role='creator'`,
 ]];
 
 function sqliteDriver(file) {

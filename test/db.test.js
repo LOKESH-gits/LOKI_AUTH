@@ -50,6 +50,32 @@ test('migrations are idempotent and data persists across restarts', async () => 
   let db = await openDb(cfg); await db.run("INSERT INTO rate_limits VALUES('k',1,2)"); await db.close();
   db = await openDb(cfg); assert.equal((await db.get('SELECT COUNT(*) AS n FROM rate_limits')).n, 1); await db.close(); fs.rmSync(dir, { recursive: true });
 });
+test('Creator role migration defaults users and enforces a single Creator', async () => {
+  const db = await openDb(loadConfig({ SQLITE_PATH: ':memory:' }));
+  try {
+    assert.equal((await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v, 2);
+
+    const insert = (id, role) => db.run(
+      'INSERT INTO users(id,email,username,password_hash,role,password_changed_at,created_at,updated_at) VALUES(?,?,?,?,?,1,1,1)',
+      [id, id + '@example.test', id, 'test-hash', role]
+    );
+
+    await db.run(
+      'INSERT INTO users(id,email,username,password_hash,password_changed_at,created_at,updated_at) VALUES(?,?,?,?,1,1,1)',
+      ['ordinary', 'ordinary@example.test', 'ordinary', 'test-hash']
+    );
+    assert.equal((await db.get('SELECT role FROM users WHERE id=?', ['ordinary'])).role, 'user');
+
+    await insert('creator-one', 'creator');
+    assert.equal((await db.get('SELECT role FROM users WHERE id=?', ['creator-one'])).role, 'creator');
+
+    await assert.rejects(insert('creator-two', 'creator'), /UNIQUE/);
+    await assert.rejects(insert('invalid-role', 'admin'), /CHECK/);
+  } finally {
+    await db.close();
+  }
+});
+
 test('Turso adapter passes the same contract against a protocol stand-in', async () => {
   const fake = await fakeTurso(), db = await openDb({ dbDriver: 'turso', tursoUrl: fake.url, tursoToken: 'test-token' });
   await contract(db);
