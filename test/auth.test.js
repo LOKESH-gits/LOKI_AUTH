@@ -58,6 +58,26 @@ test('CSRF token and exact origin are required', async () => {
   assert.equal((await c.post(url, {}, { origin: '' })).status, 403);
   assert.equal((await c.post(url, {}, { 'content-type': 'text/plain' })).status, 415);
 });
+test('JSON content type accepts valid JSON media types and rejects JSONP', async () => {
+  const c = s.client();
+
+  const standard = await c.post('/api/demo/start', {}, {
+    'content-type': 'application/json'
+  });
+  assert.equal(standard.status, 201, standard.text);
+
+  const charset = await c.post('/api/demo/start', {}, {
+    'content-type': 'application/json; charset=utf-8'
+  });
+  assert.equal(charset.status, 201, charset.text);
+
+  const jsonp = await c.post('/api/demo/start', {}, {
+    'content-type': 'application/jsonp'
+  });
+  assert.equal(jsonp.status, 415, jsonp.text);
+  assert.equal(jsonp.body.error.code, 'BAD_CONTENT_TYPE');
+});
+
 test('security headers and cookie flags', async () => {
   const c = s.client(), r = await c.post('/api/demo/start');
   const sid = r.headers.getSetCookie().find(x => x.startsWith('la_sid='));
@@ -217,4 +237,434 @@ test('logs contain no secrets and errors expose no internals', async () => {
   assert.equal(r.status, 500); assert.ok(!/boom|stack|Vault!/.test(r.text));
   assert.equal(s.logs.length, 1); assert.ok(!s.logs[0].includes(PASSWORD) && !s.logs[0].includes(sid));
   const dump = JSON.stringify(await s.db.all('SELECT * FROM activity_logs')); assert.ok(!dump.includes(PASSWORD) && !dump.includes(sid));
+});
+
+test('trusted Feast origin is accepted while unlisted origins remain blocked', async () => {
+  const trusted = 'https://loki-feast.netlify.app';
+  const x = await start({ TRUSTED_ORIGINS: trusted });
+  try {
+    const c = x.client();
+    const accepted = await c.post('/api/demo/start', {}, { origin: trusted });
+    assert.equal(accepted.status, 201, accepted.text);
+
+    const rejected = await x.client().post('/api/demo/start', {}, {
+      origin: 'https://evil.example'
+    });
+    assert.equal(rejected.status, 403);
+    assert.equal(rejected.body.error.code, 'BAD_ORIGIN');
+  } finally {
+    await x.stop();
+  }
+});
+
+
+test('public Feast endpoints expose published content only', async () => {
+  await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+  const user = await s.db.get("SELECT id FROM users WHERE username='alice'");
+  const now = Date.now();
+
+  const publishedRecipe = {
+    id: 'public-pasta',
+    title: 'Public Pasta',
+    desc: 'A published recipe'
+  };
+  const draftRecipe = {
+    id: 'private-cake',
+    title: 'Private Cake'
+  };
+  const publishedCollection = {
+    id: 'family-favourites',
+    name: 'Family Favourites',
+    ids: ['public-pasta']
+  };
+  const draftCollection = {
+    id: 'private-list',
+    name: 'Private List',
+    ids: []
+  };
+  const profile = {
+    name: 'LOKESH B',
+    role: 'Creator',
+    intro: 'Welcome to LOKI_FEAST'
+  };
+
+  await s.db.run(
+    'INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+    ['public-pasta', user.id, JSON.stringify(publishedRecipe), 'published', now, now]
+  );
+  await s.db.run(
+    'INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+    ['private-cake', user.id, JSON.stringify(draftRecipe), 'draft', now, now]
+  );
+  await s.db.run(
+    'INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+    ['family-favourites', user.id, JSON.stringify(publishedCollection), 'published', now, now]
+  );
+  await s.db.run(
+    'INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+    ['private-list', user.id, JSON.stringify(draftCollection), 'draft', now, now]
+  );
+  await s.db.run(
+    'INSERT INTO feast_creator_profiles(creator_id,content_json,updated_at) VALUES(?,?,?)',
+    [user.id, JSON.stringify(profile), now]
+  );
+
+  const visitor = s.client();
+
+  const recipes = await visitor.get('/api/feast/recipes');
+  assert.equal(recipes.status, 200, recipes.text);
+  assert.deepEqual(recipes.body.data.recipes.map(r => r.id), ['public-pasta']);
+
+  const recipe = await visitor.get('/api/feast/recipes/public-pasta');
+  assert.equal(recipe.status, 200, recipe.text);
+  assert.equal(recipe.body.data.recipe.title, 'Public Pasta');
+
+  const hiddenRecipe = await visitor.get('/api/feast/recipes/private-cake');
+  assert.equal(hiddenRecipe.status, 404);
+
+  const collections = await visitor.get('/api/feast/collections');
+  assert.equal(collections.status, 200, collections.text);
+  assert.deepEqual(collections.body.data.collections.map(c => c.id), ['family-favourites']);
+
+  const creatorProfile = await visitor.get('/api/feast/profile');
+  assert.equal(creatorProfile.status, 200, creatorProfile.text);
+  assert.equal(creatorProfile.body.data.profile.name, 'LOKESH B');
+});
+
+
+test('Creator Feast API enforces access and publishing rules', async () => {
+  const recipe = {
+    id: 'feast-test-pasta',
+    title: 'Test Pasta',
+    desc: 'A test recipe',
+    cats: ['Dinner'],
+    cuisine: 'Italian',
+    prep: 10,
+    cook: 15,
+    servings: 2,
+    diff: 'Easy',
+    art: { kind: 'food', cols: ['#123456'] },
+    ings: [{ qty: 200, unit: 'g', name: 'pasta' }],
+    steps: [{ t: 'Boil the pasta.' }],
+    pop: 0,
+    by: 'LOKESH',
+    created: Date.now(),
+    note: '',
+    photo: '',
+    story: null
+  };
+
+  const anonymous = s.client();
+  const anonymousWrite = await anonymous.put('/api/feast/recipes/feast-test-pasta', { recipe });
+  assert.equal(anonymousWrite.status, 401);
+
+  const ordinary = await signup('ordinary');
+  const ordinaryWrite = await ordinary.put('/api/feast/recipes/feast-test-pasta', { recipe });
+  assert.equal(ordinaryWrite.status, 403);
+  assert.equal(ordinaryWrite.body.error.code, 'CREATOR_REQUIRED');
+
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+
+  const invalidPhoto = structuredClone(recipe);
+  invalidPhoto.photo = 'data:image/jpeg;base64,AAAA';
+  const rejectedPhoto = await creator.put('/api/feast/recipes/feast-test-pasta', {
+    recipe: invalidPhoto
+  });
+  assert.equal(rejectedPhoto.status, 422);
+
+  const savedDraft = await creator.put('/api/feast/recipes/feast-test-pasta', { recipe });
+  assert.equal(savedDraft.status, 200, savedDraft.text);
+  assert.equal(savedDraft.body.data.status, 'draft');
+
+  const visitor = s.client();
+  const hiddenDraft = await visitor.get('/api/feast/recipes/feast-test-pasta');
+  assert.equal(hiddenDraft.status, 404);
+
+  const published = await creator.put('/api/feast/recipes/feast-test-pasta', {
+    recipe,
+    status: 'published'
+  });
+  assert.equal(published.status, 200, published.text);
+  assert.equal(published.body.data.status, 'published');
+
+  const visible = await visitor.get('/api/feast/recipes/feast-test-pasta');
+  assert.equal(visible.status, 200, visible.text);
+  assert.equal(visible.body.data.recipe.title, 'Test Pasta');
+
+  const collection = {
+    id: 'feast-test-collection',
+    name: 'Test Collection',
+    desc: 'A test collection',
+    ids: ['feast-test-pasta']
+  };
+  const savedCollection = await creator.put(
+    '/api/feast/collections/feast-test-collection',
+    { collection, status: 'published' }
+  );
+  assert.equal(savedCollection.status, 200, savedCollection.text);
+
+  const publicCollections = await visitor.get('/api/feast/collections');
+  assert.equal(publicCollections.status, 200);
+  assert.ok(publicCollections.body.data.collections.some(c => c.id === collection.id));
+
+  const profile = {
+    name: 'LOKESH B',
+    role: 'Creator',
+    intro: 'Welcome to LOKI_FEAST',
+    philosophy: 'Cook with care.',
+    why: 'Keep family recipes alive.',
+    photo: ''
+  };
+  const savedProfile = await creator.put('/api/feast/profile', { profile });
+  assert.equal(savedProfile.status, 200, savedProfile.text);
+
+  const publicProfile = await visitor.get('/api/feast/profile');
+  assert.equal(publicProfile.status, 200);
+  assert.equal(publicProfile.body.data.profile.name, 'LOKESH B');
+
+  const ordinaryProfileUpdate = await ordinary.put('/api/feast/profile', { profile });
+  assert.equal(ordinaryProfileUpdate.status, 403);
+
+  const ordinaryCollectionUpdate = await ordinary.put(
+    '/api/feast/collections/feast-test-collection',
+    { collection, status: 'published' }
+  );
+  assert.equal(ordinaryCollectionUpdate.status, 403);
+
+  // A Creator must not overwrite content owned by another account.
+  const foreignRecipe = { ...recipe, id: 'feast-owned-by-ordinary' };
+  const now = Date.now();
+  await s.db.run(
+    `INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at)
+     SELECT ?, id, ?, 'published', ?, ? FROM users WHERE username=?`,
+    ['feast-owned-by-ordinary', JSON.stringify(foreignRecipe), now, now, 'ordinary']
+  );
+  const ownershipConflict = await creator.put(
+    '/api/feast/recipes/feast-owned-by-ordinary',
+    { recipe: foreignRecipe, status: 'published' }
+  );
+  assert.equal(ownershipConflict.status, 409);
+  assert.equal(ownershipConflict.body.error.code, 'CONTENT_ID_CONFLICT');
+
+  // Collections cannot reference another user's recipe.
+  const foreignCollection = {
+    id: 'foreign-recipe-collection',
+    name: 'Foreign Recipe',
+    desc: '',
+    ids: ['feast-owned-by-ordinary']
+  };
+  const rejectedForeignCollection = await creator.put(
+    '/api/feast/collections/foreign-recipe-collection',
+    { collection: foreignCollection, status: 'published' }
+  );
+  assert.equal(rejectedForeignCollection.status, 422);
+  assert.equal(rejectedForeignCollection.body.error.code, 'INVALID_RECIPE_REFERENCE');
+
+  // Published collections cannot reference draft recipes.
+  const draftRecipe = { ...recipe, id: 'feast-draft-reference' };
+  const savedDraftRecipe = await creator.put(
+    '/api/feast/recipes/feast-draft-reference',
+    { recipe: draftRecipe, status: 'draft' }
+  );
+  assert.equal(savedDraftRecipe.status, 200, savedDraftRecipe.text);
+
+  const draftCollection = {
+    id: 'draft-recipe-collection',
+    name: 'Draft Recipe',
+    desc: '',
+    ids: ['feast-draft-reference']
+  };
+  const rejectedDraftCollection = await creator.put(
+    '/api/feast/collections/draft-recipe-collection',
+    { collection: draftCollection, status: 'published' }
+  );
+  assert.equal(rejectedDraftCollection.status, 422);
+  assert.equal(rejectedDraftCollection.body.error.code, 'INVALID_RECIPE_REFERENCE');
+
+  const ordinaryDelete = await ordinary.del(
+    '/api/feast/recipes/feast-test-pasta'
+  );
+  assert.equal(ordinaryDelete.status, 403);
+
+  const ordinaryCollectionDelete = await ordinary.del(
+    '/api/feast/collections/feast-test-collection'
+  );
+  assert.equal(ordinaryCollectionDelete.status, 403);
+
+  // A published collection prevents its recipe from being demoted.
+  const blockedDemotion = await creator.put('/api/feast/recipes/feast-test-pasta', {
+    recipe,
+    status: 'draft'
+  });
+  assert.equal(blockedDemotion.status, 409, blockedDemotion.text);
+  assert.equal(blockedDemotion.body.error.code, 'RECIPE_IN_PUBLISHED_COLLECTION');
+
+  // A recipe referenced by a collection cannot be deleted.
+  const blockedDelete = await creator.del('/api/feast/recipes/feast-test-pasta');
+  assert.equal(blockedDelete.status, 409);
+  assert.equal(blockedDelete.body.error.code, 'RECIPE_IN_USE');
+
+  // Remove the reference, then demotion and deletion are allowed.
+  const emptiedCollection = {
+    ...collection,
+    ids: []
+  };
+  const updatedCollection = await creator.put(
+    '/api/feast/collections/feast-test-collection',
+    { collection: emptiedCollection, status: 'published' }
+  );
+  assert.equal(updatedCollection.status, 200, updatedCollection.text);
+
+  const hiddenAgain = await creator.put('/api/feast/recipes/feast-test-pasta', {
+    recipe,
+    status: 'draft'
+  });
+  assert.equal(hiddenAgain.status, 200, hiddenAgain.text);
+
+  const noLongerPublic = await visitor.get('/api/feast/recipes/feast-test-pasta');
+  assert.equal(noLongerPublic.status, 404);
+
+  const deleted = await creator.del('/api/feast/recipes/feast-test-pasta');
+  assert.equal(deleted.status, 200, deleted.text);
+
+  const missing = await visitor.get('/api/feast/recipes/feast-test-pasta');
+  assert.equal(missing.status, 404);
+
+  const deletedCollection = await creator.del(
+    '/api/feast/collections/feast-test-collection'
+  );
+  assert.equal(deletedCollection.status, 200, deletedCollection.text);
+
+  const collectionsAfterDelete = await visitor.get('/api/feast/collections');
+  assert.equal(collectionsAfterDelete.status, 200);
+  assert.ok(!collectionsAfterDelete.body.data.collections.some(
+    c => c.id === 'feast-test-collection'
+  ));
+});
+
+test('Creator endpoint requires an authenticated Creator role', async () => {
+  const anonymous = await s.client().get('/api/creator/me');
+  assert.equal(anonymous.status, 401);
+
+  const ordinary = await signup('ordinary');
+  const denied = await ordinary.get('/api/creator/me');
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error.code, 'CREATOR_REQUIRED');
+
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+  const allowed = await creator.get('/api/creator/me');
+  assert.equal(allowed.status, 200, allowed.text);
+  assert.equal(allowed.body.data.creator.username, 'alice');
+  assert.equal(allowed.body.data.creator.role, 'creator');
+});
+
+test('Feast media grants require an authenticated Creator', async () => {
+  const anonymous = await s.client().post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(anonymous.status, 401);
+
+  const ordinary = await signup('ordinary_media');
+  const denied = await ordinary.post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error.code, 'CREATOR_REQUIRED');
+
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+  const issued = await creator.post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(issued.status, 201, issued.text);
+  const grant = issued.body.data.grant;
+  assert.equal(grant.action, 'upload');
+  assert.equal(grant.contentType, 'image/jpeg');
+  assert.equal(grant.maxBytes, 2 * 1024 * 1024);
+  assert.match(grant.mediaKey, /^creator\/.+\/[0-9a-f-]{36}\.jpg$/);
+  assert.ok(grant.expiresAt > Date.now());
+});
+
+test('Feast upload grants are size-limited and single-use', async () => {
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+  const issued = await creator.post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(issued.status, 201, issued.text);
+  const grant = issued.body.data.grant;
+  const payload = {
+    token: grant.token,
+    action: 'upload',
+    mediaKey: grant.mediaKey,
+    contentType: grant.contentType,
+    size: grant.maxBytes + 1
+  };
+
+  const oversized = await creator.post('/api/feast/media/grants/consume', payload);
+  assert.equal(oversized.status, 403);
+
+  payload.size = grant.maxBytes;
+  const consumed = await creator.post('/api/feast/media/grants/consume', payload);
+  assert.equal(consumed.status, 200, consumed.text);
+
+  const replay = await creator.post('/api/feast/media/grants/consume', payload);
+  assert.equal(replay.status, 403);
+});
+
+test('Feast delete grants cannot authorize uploads', async () => {
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+  const upload = await creator.post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(upload.status, 201, upload.text);
+  const mediaKey = upload.body.data.grant.mediaKey;
+
+  const issued = await creator.post('/api/feast/media/grants', {
+    action: 'delete', mediaKey
+  });
+  assert.equal(issued.status, 201, issued.text);
+  const grant = issued.body.data.grant;
+
+  const attemptedUpload = await creator.post('/api/feast/media/grants/consume', {
+    token: grant.token,
+    action: 'upload',
+    mediaKey: grant.mediaKey,
+    contentType: 'image/jpeg',
+    size: 1
+  });
+  assert.equal(attemptedUpload.status, 403);
+
+  const consumedAsDelete = await creator.post('/api/feast/media/grants/consume', {
+    token: grant.token,
+    action: 'delete',
+    mediaKey: grant.mediaKey,
+    contentType: 'image/jpeg',
+    size: 0
+  });
+  assert.equal(consumedAsDelete.status, 200, consumedAsDelete.text);
+});
+
+test('Feast media grants cannot be consumed after expiry', async () => {
+  const creator = await signup('alice');
+  await s.db.run("UPDATE users SET role='creator' WHERE username='alice'");
+
+  const issued = await creator.post('/api/feast/media/grants', { action: 'upload' });
+  assert.equal(issued.status, 201, issued.text);
+  const grant = issued.body.data.grant;
+
+  const tokenHash = require('node:crypto')
+    .createHash('sha256')
+    .update(grant.token)
+    .digest('hex');
+
+  await s.db.run(
+    'UPDATE feast_media_grants SET expires_at=? WHERE token_hash=?',
+    [Date.now() - 1, tokenHash]
+  );
+
+  const expired = await creator.post('/api/feast/media/grants/consume', {
+    token: grant.token,
+    action: 'upload',
+    mediaKey: grant.mediaKey,
+    contentType: 'image/jpeg',
+    size: 100
+  });
+
+  assert.equal(expired.status, 403);
+  assert.equal(expired.body.error.code, 'INVALID_MEDIA_GRANT');
 });

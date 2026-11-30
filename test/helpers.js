@@ -25,7 +25,7 @@ async function start(env = {}) {
       const text = await res.text();
       return { status: res.status, headers: res.headers, text, body: res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : null };
     }
-    return { jar, req, get: u => req('GET', u), post: (u, b, h) => req('POST', u, b, h), patch: (u, b) => req('PATCH', u, b), del: (u, b) => req('DELETE', u, b) };
+    return { jar, req, get: u => req('GET', u), post: (u, b, h) => req('POST', u, b, h), put: (u, b) => req('PUT', u, b), patch: (u, b) => req('PATCH', u, b), del: (u, b) => req('DELETE', u, b) };
   }
   const outbox = () => fs.existsSync(cfg.outboxPath) ? fs.readFileSync(cfg.outboxPath, 'utf8').trim().split('\n').map(JSON.parse) : [];
   const stop = async () => { app.server.closeAllConnections(); await new Promise(r => app.server.close(r)); await app.drain(); await db.close(); fs.rmSync(dir, { recursive: true, force: true }); };

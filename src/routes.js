@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const S = require('./security');
 const { HttpError, validate, norm, str } = require('./validation');
 const { HOUR } = require('./services');
+const Feast = require('./feast');
 
 function createRoutes({ db, cfg, svc, mail }) {
   const routes = [];
@@ -197,6 +198,242 @@ function createRoutes({ db, cfg, svc, mail }) {
     return ok('Two-factor authentication is off.');
   }, { auth: true });
 
+
+  // Public LOKI_FEAST content: drafts are never exposed.
+  add('GET', '/api/feast/recipes', async () => {
+    const rows = await db.all(
+      "SELECT content_json FROM feast_recipes WHERE status='published' ORDER BY updated_at DESC LIMIT 200"
+    );
+    return ok('Published recipes.', {
+      recipes: rows.map(r => JSON.parse(r.content_json))
+    });
+  });
+
+  add('GET', '/api/feast/recipes/:id', async ctx => {
+    const id = ctx.params.id;
+    if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(id)) {
+      throw new HttpError(404, 'NOT_FOUND', 'Recipe not found.');
+    }
+    const row = await db.get(
+      "SELECT content_json FROM feast_recipes WHERE id=? AND status='published'",
+      [id]
+    );
+    if (!row) throw new HttpError(404, 'NOT_FOUND', 'Recipe not found.');
+    return ok('Published recipe.', { recipe: JSON.parse(row.content_json) });
+  });
+
+  add('GET', '/api/feast/collections', async () => {
+    const rows = await db.all(
+      "SELECT content_json FROM feast_collections WHERE status='published' ORDER BY updated_at DESC LIMIT 100"
+    );
+    return ok('Published collections.', {
+      collections: rows.map(r => JSON.parse(r.content_json))
+    });
+  });
+
+  add('GET', '/api/feast/profile', async () => {
+    const row = await db.get(
+      'SELECT content_json FROM feast_creator_profiles ORDER BY updated_at DESC LIMIT 1'
+    );
+    return ok('Creator profile.', {
+      profile: row ? JSON.parse(row.content_json) : null
+    });
+  });
+
+
+// Creator-only LOKI_FEAST content management.
+// Content is draft by default. Only an explicit publish status is public.
+add('PUT', '/api/feast/recipes/:id', async ctx => {
+  const id = Feast.id(ctx.params.id);
+  const content = Feast.recipe(ctx.body.recipe, id);
+  const state = Feast.status(ctx.body.status);
+  const now = Date.now();
+
+  const existing = await db.get(
+    'SELECT id, creator_id FROM feast_recipes WHERE id=?',
+    [id]
+  );
+  if (existing && existing.creator_id !== ctx.user.id) {
+    throw new HttpError(409, 'CONTENT_ID_CONFLICT', 'That recipe ID is already in use.');
+  }
+
+  let saved;
+  try {
+    saved = await db.run(
+      `INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+         content_json=excluded.content_json,
+         status=excluded.status,
+         updated_at=excluded.updated_at
+       WHERE feast_recipes.creator_id=excluded.creator_id
+       RETURNING id`,
+      [id, ctx.user.id, JSON.stringify(content), state, now, now]
+    );
+  } catch (error) {
+    if (String(error?.message || '').includes('FEAST_RECIPE_IN_PUBLISHED_COLLECTION')) {
+      throw new HttpError(
+        409,
+        'RECIPE_IN_PUBLISHED_COLLECTION',
+        'Remove this recipe from published collections before changing it to a draft.'
+      );
+    }
+    throw error;
+  }
+  if (!saved.length) {
+    throw new HttpError(409, 'CONTENT_ID_CONFLICT', 'That recipe ID is already in use.');
+  }
+
+  return ok('Recipe saved.', { recipe: content, status: state });
+}, { creator: true, maxBodyBytes: 131072 });
+
+add('DELETE', '/api/feast/recipes/:id', async ctx => {
+  const id = Feast.id(ctx.params.id);
+  const existing = await db.get(
+    'SELECT id FROM feast_recipes WHERE id=? AND creator_id=?',
+    [id, ctx.user.id]
+  );
+  if (!existing) throw new HttpError(404, 'NOT_FOUND', 'Recipe not found.');
+
+  // Do not leave broken recipe references inside Creator collections.
+  const collections = await db.all(
+    'SELECT id, content_json FROM feast_collections WHERE creator_id=?',
+    [ctx.user.id]
+  );
+  const usedBy = collections.find(row => {
+    try {
+      const collection = JSON.parse(row.content_json);
+      return Array.isArray(collection.ids) && collection.ids.includes(id);
+    } catch {
+      return true;
+    }
+  });
+  if (usedBy) {
+    throw new HttpError(
+      409,
+      'RECIPE_IN_USE',
+      'Remove this recipe from its collections before deleting it.'
+    );
+  }
+
+  try {
+    await db.run(
+      'DELETE FROM feast_recipes WHERE id=? AND creator_id=?',
+      [id, ctx.user.id]
+    );
+  } catch (error) {
+    if (String(error?.message || '').includes('FEAST_RECIPE_IN_USE')) {
+      throw new HttpError(
+        409,
+        'RECIPE_IN_USE',
+        'Remove this recipe from its collections before deleting it.'
+      );
+    }
+    throw error;
+  }
+  return ok('Recipe deleted.', { id });
+}, { creator: true });
+
+add('PUT', '/api/feast/collections/:id', async ctx => {
+  const id = Feast.id(ctx.params.id);
+  const content = Feast.collection(ctx.body.collection, id);
+  const state = Feast.status(ctx.body.status);
+  const now = Date.now();
+
+  // Collections may reference only recipes owned by this Creator.
+  // Published collections may reference only published recipes.
+  if (content.ids.length) {
+    const placeholders = content.ids.map(() => '?').join(',');
+    const recipes = await db.all(
+      `SELECT id, status FROM feast_recipes
+       WHERE creator_id=? AND id IN (${placeholders})`,
+      [ctx.user.id, ...content.ids]
+    );
+    const available = new Map(recipes.map(recipe => [recipe.id, recipe.status]));
+    const invalid = content.ids.filter(recipeId => {
+      const recipeStatus = available.get(recipeId);
+      return !recipeStatus || (state === 'published' && recipeStatus !== 'published');
+    });
+    if (invalid.length) {
+      throw new HttpError(
+        422,
+        'INVALID_RECIPE_REFERENCE',
+        'Every collection recipe must belong to you and be published before the collection can be published.'
+      );
+    }
+  }
+
+  const existing = await db.get(
+    'SELECT id, creator_id FROM feast_collections WHERE id=?',
+    [id]
+  );
+  if (existing && existing.creator_id !== ctx.user.id) {
+    throw new HttpError(409, 'CONTENT_ID_CONFLICT', 'That collection ID is already in use.');
+  }
+
+  let saved;
+      try {
+        saved = await db.run(
+          `INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET
+             content_json=excluded.content_json,
+             status=excluded.status,
+             updated_at=excluded.updated_at
+           WHERE feast_collections.creator_id=excluded.creator_id
+           RETURNING id`,
+          [id, ctx.user.id, JSON.stringify(content), state, now, now]
+        );
+      } catch (error) {
+        if (String(error?.message || '').includes('FEAST_COLLECTION_RECIPE_INVALID')) {
+          throw new HttpError(
+            422,
+            'INVALID_RECIPE_REFERENCE',
+            'The collection references a recipe that is missing, unpublished, or not owned by you.'
+          );
+        }
+        throw error;
+      }
+  if (!saved.length) {
+    throw new HttpError(409, 'CONTENT_ID_CONFLICT', 'That collection ID is already in use.');
+  }
+
+  return ok('Collection saved.', { collection: content, status: state });
+}, { creator: true, maxBodyBytes: 131072 });
+
+add('DELETE', '/api/feast/collections/:id', async ctx => {
+  const id = Feast.id(ctx.params.id);
+  const existing = await db.get(
+    'SELECT id FROM feast_collections WHERE id=? AND creator_id=?',
+    [id, ctx.user.id]
+  );
+  if (!existing) throw new HttpError(404, 'NOT_FOUND', 'Collection not found.');
+
+  await db.run(
+    'DELETE FROM feast_collections WHERE id=? AND creator_id=?',
+    [id, ctx.user.id]
+  );
+  return ok('Collection deleted.', { id });
+}, { creator: true });
+
+add('PUT', '/api/feast/profile', async ctx => {
+  const content = Feast.profile(ctx.body.profile);
+  await db.run(
+    `INSERT INTO feast_creator_profiles(creator_id,content_json,updated_at)
+     VALUES(?,?,?)
+     ON CONFLICT(creator_id) DO UPDATE SET
+       content_json=excluded.content_json,
+       updated_at=excluded.updated_at`,
+    [ctx.user.id, JSON.stringify(content), Date.now()]
+  );
+  return ok('Creator profile saved.', { profile: content });
+}, { creator: true, maxBodyBytes: 131072 });
+
+// Creator identity is read from the authenticated database session, never from client input.
+  add('GET', '/api/creator/me', async ctx => ok('Creator access confirmed.', {
+    creator: { id: ctx.user.id, username: ctx.user.username, role: ctx.user.role }
+  }), { creator: true });
+
   add('GET', '/api/profile', async ctx => ok('Profile.', { user: await publicUser(ctx.user.id) }), { auth: true });
 
   add('PATCH', '/api/profile', async ctx => {
@@ -283,6 +520,82 @@ function createRoutes({ db, cfg, svc, mail }) {
     ctx.clearSession();
     return ok('Your account and its data were deleted.');
   }, { auth: true });
+
+
+  // Short-lived, single-use Creator authorization for durable Feast media.
+  add('POST', '/api/feast/media/grants', async ctx => {
+    const action = ctx.body?.action;
+    if (!['upload', 'delete'].includes(action)) {
+      throw new HttpError(422, 'INVALID_MEDIA_ACTION', 'Choose a valid media action.');
+    }
+
+    const maxBytes = action === 'upload' ? 2 * 1024 * 1024 : 1;
+    let mediaKey;
+
+    if (action === 'upload') {
+      mediaKey = 'creator/' + ctx.user.id + '/' + crypto.randomUUID() + '.jpg';
+    } else {
+      mediaKey = String(ctx.body?.mediaKey || '');
+      const prefix = 'creator/' + ctx.user.id + '/';
+      if (!mediaKey.startsWith(prefix) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/.test(mediaKey.slice(prefix.length))) {
+        throw new HttpError(422, 'INVALID_MEDIA_KEY', 'That media key is not valid.');
+      }
+    }
+
+    const token = S.randomToken(32);
+    const createdAt = Date.now();
+    const expiresAt = createdAt + 90 * 1000;
+
+    await db.run(
+      `INSERT INTO feast_media_grants
+       (token_hash, creator_id, action, media_key, content_type, max_bytes, created_at, expires_at)
+       VALUES (?, ?, ?, ?, 'image/jpeg', ?, ?, ?)`,
+      [S.sha256(token), ctx.user.id, action, mediaKey, maxBytes, createdAt, expiresAt]
+    );
+
+    return ok('Media authorization created.', {
+      grant: { token, action, mediaKey, contentType: 'image/jpeg', maxBytes, expiresAt }
+    }, 201);
+  }, { creator: true, maxBodyBytes: 4096 });
+
+  add('POST', '/api/feast/media/grants/consume', async ctx => {
+    const token = String(ctx.body?.token || '');
+    const action = ctx.body?.action;
+    const mediaKey = String(ctx.body?.mediaKey || '');
+    const contentType = String(ctx.body?.contentType || '');
+    const size = ctx.body?.size;
+
+    if (token.length < 32 || token.length > 128 ||
+        !['upload', 'delete'].includes(action) ||
+        contentType !== 'image/jpeg' ||
+        !Number.isSafeInteger(size) || size < 0 ||
+        (action === 'delete' && size !== 0)) {
+      throw new HttpError(422, 'INVALID_MEDIA_GRANT', 'The media authorization details are invalid.');
+    }
+
+    const [consumed] = await db.tx([[
+      `UPDATE feast_media_grants
+       SET consumed_at = ?
+       WHERE token_hash = ?
+         AND creator_id = ?
+         AND action = ?
+         AND media_key = ?
+         AND content_type = ?
+         AND max_bytes >= ?
+         AND expires_at > ?
+         AND consumed_at IS NULL
+       RETURNING token_hash`,
+      [Date.now(), S.sha256(token), ctx.user.id, action, mediaKey, contentType, size, Date.now()]
+    ]]);
+
+    if (!consumed || consumed.length !== 1) {
+      throw new HttpError(403, 'INVALID_MEDIA_GRANT', 'The media authorization is invalid, expired, or already used.');
+    }
+
+    return ok('Media authorization accepted.');
+  }, { creator: true, maxBodyBytes: 4096 });
+
 
   return function match(method, pathname) {
     const parts = pathname.split('/');

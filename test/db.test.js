@@ -53,7 +53,7 @@ test('migrations are idempotent and data persists across restarts', async () => 
 test('Creator role migration defaults users and enforces a single Creator', async () => {
   const db = await openDb(loadConfig({ SQLITE_PATH: ':memory:' }));
   try {
-    assert.equal((await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v, 2);
+    assert.equal((await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v, 5);
 
     const insert = (id, role) => db.run(
       'INSERT INTO users(id,email,username,password_hash,role,password_changed_at,created_at,updated_at) VALUES(?,?,?,?,?,1,1,1)',
@@ -92,4 +92,253 @@ test('production configuration is validated without echoing values', () => {
   assert.throws(() => loadConfig({ NODE_ENV: 'production', APP_SECRET: 'shortsecretvalue' }), e => /APP_SECRET/.test(e.message) && !e.message.includes('shortsecretvalue'));
   assert.throws(() => loadConfig({ NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), DB_DRIVER: 'sqlite', BASE_URL: 'https://a.test' }), /turso/);
   assert.ok(loadConfig({ NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), TURSO_URL: 'libsql://d.turso.io', TURSO_TOKEN: 't', RENDER_EXTERNAL_URL: 'https://a.onrender.com' }));
+});
+
+test('BASE_URL accepts only a clean HTTP(S) origin', () => {
+  for (const value of [
+    'https://user:pass@example.com',
+    'https://example.com/path',
+    'https://example.com?next=/',
+    'https://example.com#fragment',
+    'ftp://example.com'
+  ]) {
+    assert.throws(
+      () => loadConfig({ BASE_URL: value }),
+      /BASE_URL/
+    );
+  }
+
+  assert.ok(loadConfig({ BASE_URL: 'http://localhost:3000' }));
+});
+
+test('trusted origins reject paths, wildcards and non-HTTPS external origins', () => {
+  for (const value of [
+    'https://example.com/path',
+    'https://*.example.com',
+    'http://example.com'
+  ]) {
+    assert.throws(
+      () => loadConfig({ TRUSTED_ORIGINS: value }),
+      /TRUSTED_ORIGINS/
+    );
+  }
+
+  // Invalid entries must not stop validation of later entries.
+  assert.throws(
+    () => loadConfig({
+      TRUSTED_ORIGINS: 'https://bad.example/path,https://loki-feast.netlify.app,http://also-bad.example'
+    }),
+    e => (e.message.match(/TRUSTED_ORIGINS/g) || []).length === 2
+  );
+
+  const cfg = loadConfig({
+    TRUSTED_ORIGINS: 'https://loki-feast.netlify.app'
+  });
+  assert.ok(cfg.trustedOrigins.includes('https://loki-feast.netlify.app'));
+});
+test('Feast migration creates Creator-owned content tables with constraints', async () => {
+  const db = await openDb(loadConfig({ SQLITE_PATH: ':memory:' }));
+  try {
+    assert.equal(
+      (await db.get('SELECT MAX(version) AS v FROM schema_migrations')).v,
+      5
+    );
+
+    await db.run(
+      `INSERT INTO users(id,email,username,password_hash,role,password_changed_at,created_at,updated_at)
+       VALUES(?,?,?,?,?,1,1,1)`,
+      ['feast-creator', 'feast@example.test', 'feastcreator', 'test-hash', 'creator']
+    );
+
+    const recipe = {
+      id: 'masala-dosa',
+      title: 'Masala Dosa',
+      ings: [{ name: 'Rice', amount: '2 cups' }],
+      steps: ['Prepare batter', 'Cook dosa'],
+      story: { memory: 'Family breakfast' }
+    };
+
+    await db.run(
+      `INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at)
+       VALUES(?,?,?,?,1,1)`,
+      ['masala-dosa', 'feast-creator', JSON.stringify(recipe), 'published']
+    );
+
+    const saved = await db.get(
+      'SELECT content_json,status FROM feast_recipes WHERE id=?',
+      ['masala-dosa']
+    );
+
+    assert.deepEqual(JSON.parse(saved.content_json), recipe);
+    assert.equal(saved.status, 'published');
+
+    await assert.rejects(
+      db.run(
+        `INSERT INTO feast_recipes(id,creator_id,content_json,created_at,updated_at)
+         VALUES(?,?,?,?,1)`,
+        ['invalid', 'missing-creator', '{}', 1]
+      ),
+      /FOREIGN KEY/
+    );
+
+    await db.run(
+      `INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at)
+       VALUES(?,?,?,?,1,1)`,
+      ['family-favourites', 'feast-creator', '{"name":"Family Favourites","ids":["masala-dosa"]}', 'published']
+    );
+
+    // Database-level validation of collection-to-recipe references.
+    await db.run(
+      'INSERT INTO users(id,email,username,password_hash,password_changed_at,created_at,updated_at) VALUES(?,?,?,?,1,1,1)',
+      ['other-user', 'other@example.test', 'otheruser', 'test-hash']
+    );
+
+    await db.run(
+      "INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,'draft',1,1)",
+      ['draft-recipe', 'feast-creator', JSON.stringify({ id: 'draft-recipe' })]
+    );
+
+    await db.run(
+      "INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,'published',1,1)",
+      ['foreign-recipe', 'other-user', JSON.stringify({ id: 'foreign-recipe' })]
+    );
+
+    for (const [collectionId, recipeId] of [
+      ['missing-ref', 'not-here'],
+      ['foreign-ref', 'foreign-recipe'],
+      ['draft-ref', 'draft-recipe']
+    ]) {
+      await assert.rejects(
+        db.run(
+          "INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,'published',1,1)",
+          [collectionId, 'feast-creator', JSON.stringify({ ids: [recipeId] })]
+        ),
+        /FEAST_COLLECTION_RECIPE_INVALID/
+      );
+    }
+
+    await db.run(
+      "INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at) VALUES(?,?,?,'draft',1,1)",
+      ['draft-collection', 'feast-creator', '{"ids":["draft-recipe"]}']
+    );
+
+    await assert.rejects(
+      db.run("UPDATE feast_collections SET status='published' WHERE id='draft-collection'"),
+      /FEAST_COLLECTION_RECIPE_INVALID/
+    );
+
+    await assert.rejects(
+      db.run("UPDATE feast_recipes SET status='draft' WHERE id='masala-dosa'"),
+      /FEAST_RECIPE_IN_PUBLISHED_COLLECTION/
+    );
+
+    await assert.rejects(
+      db.run("DELETE FROM feast_recipes WHERE id='masala-dosa'"),
+      /FEAST_RECIPE_IN_USE/
+    );
+
+    // Removing references allows the recipe to be demoted and deleted.
+    await db.run(
+      `UPDATE feast_collections SET content_json='{"ids":[]}' WHERE id='family-favourites'`
+    );
+    await db.run("UPDATE feast_recipes SET status='draft' WHERE id='masala-dosa'");
+    await db.run("DELETE FROM feast_recipes WHERE id='masala-dosa'");
+
+    await db.run("DELETE FROM feast_collections WHERE id='draft-collection'");
+    await db.run("DELETE FROM feast_recipes WHERE id='draft-recipe'");
+
+    await db.run(
+      'INSERT INTO feast_creator_profiles(creator_id,content_json,updated_at) VALUES(?,?,1)',
+      ['feast-creator', '{"name":"LOKESH"}']
+    );
+
+    await assert.rejects(
+      db.run(
+        'INSERT INTO feast_creator_profiles(creator_id,content_json,updated_at) VALUES(?,?,1)',
+        ['feast-creator', '{"name":"Another"}']
+      ),
+      /UNIQUE/
+    );
+
+    // Media grants enforce Creator ownership, allowed actions and size limits.
+  const grant = {
+    token_hash: 'grant-hash-1',
+    creator_id: 'feast-creator',
+    action: 'upload',
+    media_key: 'creator/feast-creator/test.jpg',
+    content_type: 'image/jpeg',
+    max_bytes: 2097152,
+    created_at: 100,
+    expires_at: 200,
+    consumed_at: null
+  };
+  await db.run(
+    `INSERT INTO feast_media_grants
+     (token_hash,creator_id,action,media_key,content_type,max_bytes,created_at,expires_at,consumed_at)
+     VALUES(?,?,?,?,?,?,?,?,?)`,
+    Object.values(grant)
+  );
+  assert.equal(
+    (await db.get('SELECT creator_id,action,max_bytes FROM feast_media_grants WHERE token_hash=?', ['grant-hash-1'])).action,
+    'upload'
+  );
+  await assert.rejects(
+    db.run(
+      `INSERT INTO feast_media_grants
+       (token_hash,creator_id,action,media_key,content_type,max_bytes,created_at,expires_at)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      ['grant-hash-2','feast-creator','admin','creator/feast-creator/x.jpg','image/jpeg',100,100,200]
+    ),
+    /CHECK constraint/
+  );
+  await assert.rejects(
+    db.run(
+      `INSERT INTO feast_media_grants
+       (token_hash,creator_id,action,media_key,content_type,max_bytes,created_at,expires_at)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      ['grant-hash-3','feast-creator','upload','creator/feast-creator/x.png','image/png',100,100,200]
+    ),
+    /CHECK constraint/
+  );
+  await assert.rejects(
+    db.run(
+      `INSERT INTO feast_media_grants
+       (token_hash,creator_id,action,media_key,content_type,max_bytes,created_at,expires_at)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      ['grant-hash-4','feast-creator','upload','creator/feast-creator/x.jpg','image/jpeg',2097153,100,200]
+    ),
+    /CHECK constraint/
+  );
+  await assert.rejects(
+    db.run(
+      `INSERT INTO feast_media_grants
+       (token_hash,creator_id,action,media_key,content_type,max_bytes,created_at,expires_at)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      ['grant-hash-5','missing-creator','upload','creator/missing-creator/x.jpg','image/jpeg',100,100,200]
+    ),
+    /FOREIGN KEY/
+  );
+  await db.run('DELETE FROM feast_media_grants WHERE token_hash=?', ['grant-hash-1']);
+
+  // Creator deletion cascades through published Feast content.
+    await db.run(
+      `INSERT INTO feast_recipes(id,creator_id,content_json,status,created_at,updated_at)
+       VALUES(?,?,?,?,1,1)`,
+      ['cascade-recipe', 'feast-creator', JSON.stringify({ id: 'cascade-recipe' }), 'published']
+    );
+    await db.run(
+      `INSERT INTO feast_collections(id,creator_id,content_json,status,created_at,updated_at)
+       VALUES(?,?,?,?,1,1)`,
+      ['cascade-collection', 'feast-creator', JSON.stringify({ ids: ['cascade-recipe'] }), 'published']
+    );
+
+    await db.run('DELETE FROM users WHERE id=?', ['feast-creator']);
+    await db.run('DELETE FROM users WHERE id=?', ['other-user']);
+
+    assert.equal((await db.get('SELECT COUNT(*) AS n FROM feast_recipes')).n, 0);
+    assert.equal((await db.get('SELECT COUNT(*) AS n FROM feast_collections')).n, 0);
+    assert.equal((await db.get('SELECT COUNT(*) AS n FROM feast_creator_profiles')).n, 0);
+  } finally {
+    await db.close();
+  }
 });

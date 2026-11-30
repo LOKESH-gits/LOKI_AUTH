@@ -21,7 +21,7 @@ const TYPES = { '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg
 function createApp({ db, cfg, logger = console }) {
   const svc = createServices(db, cfg), mail = createMailer(cfg), pending = new Set();
   const match = createRoutes({ db, cfg, svc, mail });
-  const origin = new URL(cfg.baseUrl).origin;
+  const trustedOrigins = new Set(cfg.trustedOrigins || [new URL(cfg.baseUrl).origin]);
   const pub = path.join(__dirname, '..', 'public');
   // Allow-list loaded at startup: request paths never touch the filesystem (no traversal, no dotfiles).
   const assets = new Map(fs.readdirSync(pub).filter(f => TYPES[path.extname(f)]).map(f => ['/assets/' + f, { body: fs.readFileSync(path.join(pub, f)), type: TYPES[path.extname(f)] }]));
@@ -43,10 +43,14 @@ function createApp({ db, cfg, logger = console }) {
   }
   const send = (res, status, type, body, cache = 'no-store') => { res.writeHead(status, { 'content-type': type + '; charset=utf-8', 'cache-control': cache }); res.end(body); };
 
-  async function readJson(req) {
-    if (!String(req.headers['content-type'] || '').startsWith('application/json')) throw new HttpError(415, 'BAD_CONTENT_TYPE', 'Send JSON.');
+  async function readJson(req, maxBytes = 16384) {
+    const contentType = String(req.headers['content-type'] || '')
+      .split(';', 1)[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      throw new HttpError(415, 'BAD_CONTENT_TYPE', 'Send JSON.');
+    }
     let size = 0; const chunks = [];
-    for await (const c of req) { size += c.length; if (size > 16384) throw new HttpError(413, 'TOO_LARGE', 'Request is too large.'); chunks.push(c); }
+    for await (const c of req) { size += c.length; if (size > maxBytes) throw new HttpError(413, 'TOO_LARGE', 'Request is too large.'); chunks.push(c); }
     try { const b = JSON.parse(Buffer.concat(chunks).toString() || '{}'); if (b && typeof b === 'object' && !Array.isArray(b)) return b; } catch {}
     throw new HttpError(400, 'BAD_JSON', 'Request body is not valid JSON.');
   }
@@ -64,10 +68,10 @@ function createApp({ db, cfg, logger = console }) {
       if (!route) throw new HttpError(404, 'NOT_FOUND', 'Endpoint not found.');
       let body = {};
       if (req.method !== 'GET') {
-        if (req.headers.origin !== origin) throw new HttpError(403, 'BAD_ORIGIN', 'Request origin was rejected.');
+        if (!trustedOrigins.has(req.headers.origin)) throw new HttpError(403, 'BAD_ORIGIN', 'Request origin was rejected.');
         const seed = cookies[cookieName('la_csrf')];
         if (!seed || !S.safeEqual(req.headers['x-csrf-token'] || '', csrfFor(seed))) throw new HttpError(403, 'CSRF', 'Security token missing or invalid. Reload and try again.');
-        body = await readJson(req);
+        body = await readJson(req, route.maxBodyBytes || 16384);
       }
       // Behind Render's proxy the last X-Forwarded-For entry is the one the proxy appended.
       const ip = (cfg.trustProxy && String(req.headers['x-forwarded-for'] || '').split(',').pop().trim()) || req.socket.remoteAddress;
@@ -80,7 +84,10 @@ function createApp({ db, cfg, logger = console }) {
         clearSession() { setCookies.push(cookie('la_sid', '', 0)); },
         background(p) { const q = p.catch(() => logger.error('Background task failed')).finally(() => pending.delete(q)); pending.add(q); },
       };
-      if (route.auth) ctx.user = await svc.authenticate(ctx.token);
+      if (route.auth || route.creator) ctx.user = await svc.authenticate(ctx.token);
+      if (route.creator && ctx.user.role !== 'creator') {
+        throw new HttpError(403, 'CREATOR_REQUIRED', 'Creator access is required.');
+      }
       const out = await route.handler(ctx);
       flush(); send(res, out.status, 'application/json', JSON.stringify(out.body));
     } catch (e) {

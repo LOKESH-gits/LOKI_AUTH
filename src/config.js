@@ -20,6 +20,37 @@ function loadConfig(env = process.env) {
     trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY === 'true' : production,
   };
   const errors = [];
+  // Validate the application URL separately from the additional trusted origins.
+  let base;
+  try {
+    base = new URL(cfg.baseUrl);
+    if (!['http:', 'https:'].includes(base.protocol) ||
+        base.username || base.password ||
+        base.pathname !== '/' || base.search || base.hash) {
+      throw new Error();
+    }
+  } catch {
+    errors.push('BASE_URL must be an absolute HTTP(S) origin without credentials, paths, query or fragment');
+  }
+
+  // Exact HTTPS origins only; never accept wildcards or URL paths.
+  const trustedOrigins = new Set();
+  if (base) trustedOrigins.add(base.origin);
+
+  for (const value of String(env.TRUSTED_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean)) {
+    try {
+      const u = new URL(value);
+      if (value.includes('*') || u.origin !== value ||
+          u.protocol !== 'https:' || u.username || u.password ||
+          u.pathname !== '/' || u.search || u.hash) {
+        throw new Error();
+      }
+      trustedOrigins.add(u.origin);
+    } catch {
+      errors.push('TRUSTED_ORIGINS must contain exact HTTPS origins without paths or wildcards');
+    }
+  }
+  cfg.trustedOrigins = [...trustedOrigins];
   if (!['sqlite', 'turso'].includes(cfg.dbDriver)) errors.push('DB_DRIVER must be sqlite or turso');
   if (cfg.dbDriver === 'turso' && (!cfg.tursoUrl || !cfg.tursoToken)) errors.push('TURSO_URL and TURSO_TOKEN are required');
   if (!['none', 'resend', 'file'].includes(cfg.emailProvider)) errors.push('EMAIL_PROVIDER must be none, resend or file');

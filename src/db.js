@@ -31,8 +31,102 @@ const MIGRATIONS = [[
   `CREATE TABLE account_deletions(ref_hash TEXT NOT NULL, deleted_at INTEGER NOT NULL)`,
 ], [
   `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','creator'))`,
-  `CREATE UNIQUE INDEX idx_users_single_creator ON users(role) WHERE role='creator'`,
-]];
+    `CREATE UNIQUE INDEX idx_users_single_creator ON users(role) WHERE role='creator'`,
+], [
+  `CREATE TABLE feast_recipes (
+    id TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX idx_feast_recipes_public ON feast_recipes(status, updated_at DESC)`,
+  `CREATE TABLE feast_collections (
+    id TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX idx_feast_collections_public ON feast_collections(status, updated_at DESC)`,
+  `CREATE TABLE feast_creator_profiles (
+    creator_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    content_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+], [
+  `CREATE TRIGGER feast_collection_recipes_insert
+   BEFORE INSERT ON feast_collections
+   WHEN EXISTS (
+     SELECT 1
+     FROM json_each(NEW.content_json, '$.ids') AS item
+     LEFT JOIN feast_recipes AS r ON r.id = item.value
+     WHERE r.id IS NULL
+        OR r.creator_id <> NEW.creator_id
+        OR (NEW.status = 'published' AND r.status <> 'published')
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'FEAST_COLLECTION_RECIPE_INVALID');
+   END`,
+
+  `CREATE TRIGGER feast_collection_recipes_update
+   BEFORE UPDATE OF content_json, creator_id, status ON feast_collections
+   WHEN EXISTS (
+     SELECT 1
+     FROM json_each(NEW.content_json, '$.ids') AS item
+     LEFT JOIN feast_recipes AS r ON r.id = item.value
+     WHERE r.id IS NULL
+        OR r.creator_id <> NEW.creator_id
+        OR (NEW.status = 'published' AND r.status <> 'published')
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'FEAST_COLLECTION_RECIPE_INVALID');
+   END`,
+
+  `CREATE TRIGGER feast_recipe_delete_guard
+   BEFORE DELETE ON feast_recipes
+   WHEN EXISTS (
+     SELECT 1
+     FROM feast_collections AS c,
+          json_each(c.content_json, '$.ids') AS item
+     WHERE item.value = OLD.id
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'FEAST_RECIPE_IN_USE');
+   END`,
+
+  `CREATE TRIGGER feast_recipe_publish_guard
+   BEFORE UPDATE OF status ON feast_recipes
+   WHEN OLD.status = 'published'
+    AND NEW.status = 'draft'
+    AND EXISTS (
+      SELECT 1
+      FROM feast_collections AS c,
+           json_each(c.content_json, '$.ids') AS item
+      WHERE c.status = 'published'
+        AND item.value = OLD.id
+    )
+   BEGIN
+     SELECT RAISE(ABORT, 'FEAST_RECIPE_IN_PUBLISHED_COLLECTION');
+   END`
+], [
+  `CREATE TABLE feast_media_grants (
+    token_hash TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    action TEXT NOT NULL CHECK(action IN ('upload','delete')),
+    media_key TEXT NOT NULL,
+    content_type TEXT NOT NULL CHECK(content_type = 'image/jpeg'),
+    max_bytes INTEGER NOT NULL CHECK(max_bytes BETWEEN 1 AND 2097152),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+  )`,
+  `CREATE INDEX idx_feast_media_grants_expiry
+    ON feast_media_grants(expires_at)`
+]
+];
 
 function sqliteDriver(file) {
   const { DatabaseSync } = require('node:sqlite');
