@@ -596,6 +596,57 @@ add('PUT', '/api/feast/profile', async ctx => {
     return ok('Media authorization accepted.');
   }, { creator: true, maxBodyBytes: 4096 });
 
+  // Upload profile media through the trusted backend. The Supabase secret key never reaches the browser.
+  add('POST', '/api/feast/media/upload', async ctx => {
+    if (!cfg.supabaseUrl || !cfg.supabaseServiceRoleKey) {
+      throw new HttpError(503, 'MEDIA_STORAGE_NOT_CONFIGURED', 'Creator photo storage is not configured yet.');
+    }
+    const token = String(ctx.body?.token || '');
+    const mediaKey = String(ctx.body?.mediaKey || '');
+    const contentType = String(ctx.body?.contentType || '');
+    const imageBase64 = String(ctx.body?.imageBase64 || '');
+    if (contentType !== 'image/jpeg' || !/^creator\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.jpg$/.test(mediaKey) ||
+        imageBase64.length > 2_800_000 || !/^[A-Za-z0-9+/]*={0,2}$/.test(imageBase64)) {
+      throw new HttpError(422, 'INVALID_MEDIA', 'Choose a valid JPEG image smaller than 2 MB.');
+    }
+    const bytes = Buffer.from(imageBase64, 'base64');
+    if (!bytes.length || bytes.length > 2 * 1024 * 1024 ||
+        bytes.toString('base64').replace(/=+$/, '') !== imageBase64.replace(/=+$/, '') ||
+        bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+      throw new HttpError(422, 'INVALID_MEDIA', 'The selected file is not a valid JPEG image.');
+    }
+    const [consumed] = await db.tx([[
+      `UPDATE feast_media_grants SET consumed_at = ?
+       WHERE token_hash = ? AND creator_id = ? AND action = 'upload'
+         AND media_key = ? AND content_type = 'image/jpeg'
+         AND max_bytes >= ? AND expires_at > ? AND consumed_at IS NULL
+       RETURNING token_hash`,
+      [Date.now(), S.sha256(token), ctx.user.id, mediaKey, bytes.length, Date.now()]
+    ]]);
+    if (!consumed || consumed.length !== 1) {
+      throw new HttpError(403, 'INVALID_MEDIA_GRANT', 'The photo upload authorization is invalid or expired.');
+    }
+    const endpoint = cfg.supabaseUrl + '/storage/v1/object/loki-feast-creator/' + mediaKey.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        apikey: cfg.supabaseServiceRoleKey,
+        Authorization: 'Bearer ' + cfg.supabaseServiceRoleKey,
+        'Content-Type': 'image/jpeg',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'x-upsert': 'false'
+      },
+      body: bytes
+    });
+    if (!response.ok) {
+      await response.text().catch(() => '');
+      throw new HttpError(502, 'MEDIA_UPLOAD_FAILED', 'Supabase could not store the photo. Please try again.');
+    }
+    const publicUrl = cfg.supabaseUrl + '/storage/v1/object/public/loki-feast-creator/' +
+      mediaKey.split('/').map(encodeURIComponent).join('/');
+    return ok('Creator photo uploaded.', { photo: publicUrl, mediaKey });
+  }, { creator: true, maxBodyBytes: 3 * 1024 * 1024 });
+
 
   return function match(method, pathname) {
     const parts = pathname.split('/');

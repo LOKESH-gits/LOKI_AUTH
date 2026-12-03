@@ -94,6 +94,15 @@ test('production configuration is validated without echoing values', () => {
   assert.ok(loadConfig({ NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), TURSO_URL: 'libsql://d.turso.io', TURSO_TOKEN: 't', RENDER_EXTERNAL_URL: 'https://a.onrender.com' }));
 });
 
+test('Supabase Storage accepts the new secret key name and the legacy service-role name', () => {
+  const base = { SUPABASE_URL: 'https://uvlmlbowspuacfwohaci.supabase.co' };
+  const newer = loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_example' });
+  assert.equal(newer.supabaseServiceRoleKey, 'sb_secret_example');
+  const legacy = loadConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: 'legacy-secret-example' });
+  assert.equal(legacy.supabaseServiceRoleKey, 'legacy-secret-example');
+  assert.throws(() => loadConfig({ ...base }), /SUPABASE_SECRET_KEY/);
+});
+
 test('BASE_URL accepts only a clean HTTP(S) origin', () => {
   for (const value of [
     'https://user:pass@example.com',

@@ -138,3 +138,20 @@ Tests use in-memory or temporary databases only. Coverage percentage has not bee
 
 ## License
 MIT · **Author: LOKESH B**
+
+
+## LOKI_FEAST creator photo storage
+
+Creator profile photos are uploaded through the authenticated LOKI_AUTH backend to the
+`loki-feast-creator` public-read Supabase Storage bucket. The browser never receives the
+Supabase service-role credential. The upload endpoint requires the existing Creator role
+and a short-lived, single-use media grant.
+
+Configure these two environment variables on the Render service before enabling photo uploads:
+
+- `SUPABASE_URL=https://uvlmlbowspuacfwohaci.supabase.co`
+- `SUPABASE_SECRET_KEY` = the project's newer **secret key** (`sb_secret_...`) from Supabase Project Settings → API Keys (server-side only). The legacy `SUPABASE_SERVICE_ROLE_KEY` variable is also accepted for older deployments.
+
+Do not add the service-role key to Netlify, frontend HTML, JavaScript, or a `VITE_`/`NEXT_PUBLIC_` variable.
+Do not paste it into chat or commit it to GitHub. Public downloads are enabled by the bucket;
+there are no client upload policies, so browser visitors cannot upload or replace files directly.
