@@ -17,8 +17,9 @@ function loadConfig(env = process.env) {
     emailProvider: env.EMAIL_PROVIDER || 'none',
     emailFrom: env.EMAIL_FROM || '', resendKey: env.RESEND_API_KEY || '',
     supabaseUrl: String(env.SUPABASE_URL || '').replace(/\/+$/, ''),
-    // Supabase's newer sb_secret_ key is accepted; retain the legacy variable for existing deployments.
-    supabaseServiceRoleKey: env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '',
+    // The new secret key is the apikey; the legacy service-role JWT is the Bearer token.
+    supabaseApiKey: env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '',
+    supabaseServiceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY || '',
     outboxPath: env.OUTBOX_PATH || 'data/outbox.log',
     trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY === 'true' : production,
   };
@@ -58,7 +59,8 @@ function loadConfig(env = process.env) {
   if (cfg.dbDriver === 'turso' && (!cfg.tursoUrl || !cfg.tursoToken)) errors.push('TURSO_URL and TURSO_TOKEN are required');
   if (!['none', 'resend', 'file'].includes(cfg.emailProvider)) errors.push('EMAIL_PROVIDER must be none, resend or file');
   if (cfg.emailProvider === 'resend' && (!cfg.resendKey || !cfg.emailFrom)) errors.push('RESEND_API_KEY and EMAIL_FROM are required');
-  if (!!cfg.supabaseUrl !== !!cfg.supabaseServiceRoleKey) errors.push('SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be configured together');
+  if (!!cfg.supabaseUrl !== !!cfg.supabaseApiKey) errors.push('SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be configured together');
+  if (cfg.supabaseUrl && !cfg.supabaseServiceRoleKey) errors.push('SUPABASE_SERVICE_ROLE_KEY is required for Supabase Storage Authorization');
   if (cfg.supabaseUrl) {
     try { const u = new URL(cfg.supabaseUrl); if (u.protocol !== 'https:' || u.pathname !== '/' || u.search || u.hash) throw new Error(); }
     catch { errors.push('SUPABASE_URL must be an HTTPS project origin'); }

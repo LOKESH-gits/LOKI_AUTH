@@ -630,7 +630,7 @@ add('PUT', '/api/feast/profile', async ctx => {
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: {
-        apikey: cfg.supabaseServiceRoleKey,
+        apikey: cfg.supabaseApiKey,
         Authorization: 'Bearer ' + cfg.supabaseServiceRoleKey,
         'Content-Type': 'image/jpeg',
         'Cache-Control': 'public, max-age=31536000, immutable',

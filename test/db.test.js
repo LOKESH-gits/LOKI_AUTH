@@ -94,12 +94,28 @@ test('production configuration is validated without echoing values', () => {
   assert.ok(loadConfig({ NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), TURSO_URL: 'libsql://d.turso.io', TURSO_TOKEN: 't', RENDER_EXTERNAL_URL: 'https://a.onrender.com' }));
 });
 
-test('Supabase Storage accepts the new secret key name and the legacy service-role name', () => {
+test('Supabase Storage uses the new secret key for apikey and legacy JWT for Authorization', () => {
   const base = { SUPABASE_URL: 'https://uvlmlbowspuacfwohaci.supabase.co' };
-  const newer = loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_example' });
-  assert.equal(newer.supabaseServiceRoleKey, 'sb_secret_example');
-  const legacy = loadConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: 'legacy-secret-example' });
-  assert.equal(legacy.supabaseServiceRoleKey, 'legacy-secret-example');
+  const newer = loadConfig({
+    ...base,
+    SUPABASE_SECRET_KEY: 'sb_secret_example',
+    SUPABASE_SERVICE_ROLE_KEY: 'legacy-jwt-example'
+  });
+  assert.equal(newer.supabaseApiKey, 'sb_secret_example');
+  assert.equal(newer.supabaseServiceRoleKey, 'legacy-jwt-example');
+
+  const legacy = loadConfig({
+    ...base,
+    SUPABASE_SERVICE_ROLE_KEY: 'legacy-jwt-example'
+  });
+  assert.equal(legacy.supabaseApiKey, 'legacy-jwt-example');
+  assert.equal(legacy.supabaseServiceRoleKey, 'legacy-jwt-example');
+
+  assert.throws(() => loadConfig({
+    ...base,
+    SUPABASE_SECRET_KEY: 'sb_secret_example'
+  }), /SUPABASE_SERVICE_ROLE_KEY/);
+
   assert.throws(() => loadConfig({ ...base }), /SUPABASE_SECRET_KEY/);
 });
 

@@ -608,10 +608,12 @@ test('Feast upload grants are size-limited and single-use', async () => {
 });
 
 test('Supabase profile photo upload uses the configured server secret and creator-owned path', async () => {
-  const serverSecret = 'sb_secret_test_only_never_real';
+  const apiSecret = 'sb_secret_test_only_never_real';
+  const serviceRoleJwt = 'legacy_jwt_test_only_never_real';
   const app = await start({
     SUPABASE_URL: 'https://storage-test.supabase.co',
-    SUPABASE_SECRET_KEY: serverSecret
+    SUPABASE_SECRET_KEY: apiSecret,
+    SUPABASE_SERVICE_ROLE_KEY: serviceRoleJwt
   });
   // This test has its own app/database so the Supabase credentials are isolated.
   const originalFetch = global.fetch;
@@ -640,11 +642,12 @@ test('Supabase profile photo upload uses the configured server secret and creato
       imageBase64: bytes.toString('base64')
     });
     assert.equal(upload.status, 200, upload.text);
-    assert.equal(captured.headers.apikey, serverSecret);
-    assert.equal(captured.headers.Authorization, 'Bearer ' + serverSecret);
+    assert.equal(captured.headers.apikey, apiSecret);
+    assert.equal(captured.headers.Authorization, 'Bearer ' + serviceRoleJwt);
     assert.equal(captured.body.toString('hex'), 'ffd8ffd9');
     assert.equal(upload.body.data.photo, 'https://storage-test.supabase.co/storage/v1/object/public/loki-feast-creator/' + grant.mediaKey.split('/').map(encodeURIComponent).join('/'));
-    assert.ok(!upload.text.includes(serverSecret));
+    assert.ok(!upload.text.includes(apiSecret));
+    assert.ok(!upload.text.includes(serviceRoleJwt));
   } finally {
     global.fetch = originalFetch;
     await app.stop();

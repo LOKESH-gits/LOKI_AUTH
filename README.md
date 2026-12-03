@@ -150,7 +150,8 @@ and a short-lived, single-use media grant.
 Configure these two environment variables on the Render service before enabling photo uploads:
 
 - `SUPABASE_URL=https://uvlmlbowspuacfwohaci.supabase.co`
-- `SUPABASE_SECRET_KEY` = the project's newer **secret key** (`sb_secret_...`) from Supabase Project Settings → API Keys (server-side only). The legacy `SUPABASE_SERVICE_ROLE_KEY` variable is also accepted for older deployments.
+- `SUPABASE_SECRET_KEY` = the project's newer **secret key** (`sb_secret_...`), used as the Supabase `apikey` header (server-side only).
+- `SUPABASE_SERVICE_ROLE_KEY` = the legacy **service_role JWT**, used as the Storage API Bearer authorization token (server-side only). Configure both variables when using the newer secret key. Never expose either key in frontend code.
 
 Do not add the service-role key to Netlify, frontend HTML, JavaScript, or a `VITE_`/`NEXT_PUBLIC_` variable.
 Do not paste it into chat or commit it to GitHub. Public downloads are enabled by the bucket;
