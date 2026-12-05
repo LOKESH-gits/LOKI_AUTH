@@ -142,17 +142,30 @@ MIT · **Author: LOKESH B**
 
 ## LOKI_FEAST creator photo storage
 
-Creator profile photos are uploaded through the authenticated LOKI_AUTH backend to the
-`loki-feast-creator` public-read Supabase Storage bucket. The browser never receives the
-Supabase service-role credential. The upload endpoint requires the existing Creator role
-and a short-lived, single-use media grant.
+The Creator Studio uploads the About-page photo through this backend into one public-read Supabase Storage bucket (`loki-feast-creator`). The browser never receives a Supabase credential and there are no client upload policies, so nobody can write to the bucket directly. Everything is checked here, on the server.
 
-Configure these two environment variables on the Render service before enabling photo uploads:
+**Environment variables (Render dashboard; values are never stored in the repository)**
 
-- `SUPABASE_URL=https://uvlmlbowspuacfwohaci.supabase.co`
-- `SUPABASE_SECRET_KEY` = the project's newer **secret key** (`sb_secret_...`), used as the Supabase `apikey` header (server-side only).
-- `SUPABASE_SERVICE_ROLE_KEY` = the legacy **service_role JWT**, used as the Storage API Bearer authorization token (server-side only). Configure both variables when using the newer secret key. Never expose either key in frontend code.
+| Variable | Value |
+|---|---|
+| `SUPABASE_URL` | `https://<project-ref>.supabase.co` (HTTPS origin only) |
+| `SUPABASE_SECRET_KEY` | the project's **secret key** `sb_secret_...` (or a legacy `service_role` JWT). `SUPABASE_SERVICE_ROLE_KEY` is still read if the new name is unset. |
+| `SUPABASE_BUCKET` | optional, default `loki-feast-creator` |
+| `TRUSTED_ORIGINS` | your Netlify origin, e.g. `https://loki-feast.netlify.app`: the browser's `Origin` is the Netlify site |
 
-Do not add the service-role key to Netlify, frontend HTML, JavaScript, or a `VITE_`/`NEXT_PUBLIC_` variable.
-Do not paste it into chat or commit it to GitHub. Public downloads are enabled by the bucket;
-there are no client upload policies, so browser visitors cannot upload or replace files directly.
+`SUPABASE_URL` and the key must be set together. A publishable key, an `anon` JWT or a mistyped value stops the server at start-up with a message that never contains the value.
+
+**Which header carries the key.** A new-style `sb_secret_...` key is not a JWT. Supabase documents that it goes only in the `apikey` header, and that sending it as `Authorization: Bearer` fails because Bearer values are verified as JWTs. A legacy `service_role` JWT goes in both. The server tells the two apart by their shape and sends the right headers. The earlier code sent the secret key in both headers.
+
+**What the server enforces on every photo upload** (`POST /api/feast/media/upload`)
+- a signed-in session with the `creator` role, a CSRF token and a trusted `Origin`;
+- a single-use grant (`POST /api/feast/media/grants`, valid 90 seconds) bound to that creator and to one server-generated key `creator/<your id>/<uuid>.jpg`;
+- a real JPEG: a strict structural check (not just the first and last bytes), at most 2 MB, at most 8192 px a side and 40 megapixels, nothing after the end marker. The Studio converts any gallery picture to JPEG in the browser first, because the existing `feast_media_grants` table only allows `image/jpeg` up to 2 MB;
+- rate limits: 30 grants an hour, 10 uploads per 10 minutes, 5 self-tests an hour;
+- the picture goes from memory to Supabase; nothing is written to this server's disk; Supabase responses are never relayed, and logs carry only an operation and an HTTP status.
+
+**The saved profile.** `PUT /api/feast/profile` accepts a photo only if it is empty, unchanged, or a picture this creator uploaded (same project, bucket, folder and file-name shape, and the object exists). Links to other websites are refused because an external image host could watch every visitor of the About page. After a successful save the replaced picture is deleted and abandoned uploads older than 10 minutes are swept from the creator's folder (best effort, logged on failure).
+
+**Prove Storage works.** `/api/health` says nothing about Storage. As the signed-in creator, call `POST /api/feast/media/selftest` (the Studio has a "Check photo storage" button): it uploads a 16-pixel test image, reads it through its public URL, deletes it, and reports each step with its HTTP status and never a secret.
+
+Known limits: uploads are cached by Supabase's CDN for a year (`immutable`), so a deleted picture can stay visible at its old URL until the CDN expires it; that is why every upload has a new random name. The behaviour of a live Supabase project with each key type is verified by the self-test, not by this repository's tests, which use a stand-in.

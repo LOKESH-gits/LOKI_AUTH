@@ -607,52 +607,7 @@ test('Feast upload grants are size-limited and single-use', async () => {
   assert.equal(replay.status, 403);
 });
 
-test('Supabase profile photo upload uses the configured server secret and creator-owned path', async () => {
-  const apiSecret = 'sb_secret_test_only_never_real';
-  const serviceRoleJwt = 'legacy_jwt_test_only_never_real';
-  const app = await start({
-    SUPABASE_URL: 'https://storage-test.supabase.co',
-    SUPABASE_SECRET_KEY: apiSecret,
-    SUPABASE_SERVICE_ROLE_KEY: serviceRoleJwt
-  });
-  // This test has its own app/database so the Supabase credentials are isolated.
-  const originalFetch = global.fetch;
-  let captured = null;
-  global.fetch = async (input, init = {}) => {
-    const url = String(input);
-    if (url.startsWith('https://storage-test.supabase.co/')) {
-      captured = { url, headers: init.headers, body: Buffer.from(init.body) };
-      return new Response('{"Key":"stored"}', { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    return originalFetch(input, init);
-  };
-  try {
-    const creator = app.client();
-    const registered = await creator.post('/api/auth/register', account('photo_creator'));
-    assert.equal(registered.status, 201);
-    await app.db.run("UPDATE users SET role='creator' WHERE username='photo_creator'");
-    const issued = await creator.post('/api/feast/media/grants', { action: 'upload' });
-    assert.equal(issued.status, 201, issued.text);
-    const grant = issued.body.data.grant;
-    const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
-    const upload = await creator.post('/api/feast/media/upload', {
-      token: grant.token,
-      mediaKey: grant.mediaKey,
-      contentType: 'image/jpeg',
-      imageBase64: bytes.toString('base64')
-    });
-    assert.equal(upload.status, 200, upload.text);
-    assert.equal(captured.headers.apikey, apiSecret);
-    assert.equal(captured.headers.Authorization, 'Bearer ' + serviceRoleJwt);
-    assert.equal(captured.body.toString('hex'), 'ffd8ffd9');
-    assert.equal(upload.body.data.photo, 'https://storage-test.supabase.co/storage/v1/object/public/loki-feast-creator/' + grant.mediaKey.split('/').map(encodeURIComponent).join('/'));
-    assert.ok(!upload.text.includes(apiSecret));
-    assert.ok(!upload.text.includes(serviceRoleJwt));
-  } finally {
-    global.fetch = originalFetch;
-    await app.stop();
-  }
-});
+// The profile-photo upload tests (credentials, headers, validation, ownership, cleanup, rate limits, self-test) live in test/storage.test.js.
 
 test('Feast delete grants cannot authorize uploads', async () => {
   const creator = await signup('alice');

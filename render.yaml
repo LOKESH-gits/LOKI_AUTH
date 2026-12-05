@@ -16,3 +16,9 @@ services:
       - { key: TURSO_TOKEN, sync: false }
       - { key: DEMO_TTL_MS, value: "1800000" }
       - { key: EMAIL_PROVIDER, value: none }
+      # The browser reaches this API through Netlify, so its Origin is the Netlify site, not this service.
+      - { key: TRUSTED_ORIGINS, sync: false }       # e.g. https://loki-feast.netlify.app  (exact origin, no path, no wildcard)
+      # Permanent creator photo storage (Supabase). Set the secret in the Render dashboard only, never in this file.
+      - { key: SUPABASE_URL, sync: false }          # https://<project-ref>.supabase.co
+      - { key: SUPABASE_SECRET_KEY, sync: false }   # sb_secret_...  (or a legacy service_role JWT)
+      - { key: SUPABASE_BUCKET, value: loki-feast-creator }

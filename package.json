@@ -11,6 +11,6 @@
     "dev": "node --watch server.js",
     "check": "node scripts/check.js",
     "build": "node scripts/build-static.js",
-    "test": "node --test --test-timeout=30000 test/auth.test.js test/demo.test.js test/db.test.js"
+    "test": "node --test --test-timeout=30000 test/auth.test.js test/demo.test.js test/db.test.js test/storage.test.js"
   }
 }

@@ -94,29 +94,36 @@ test('production configuration is validated without echoing values', () => {
   assert.ok(loadConfig({ NODE_ENV: 'production', APP_SECRET: 'x'.repeat(40), TURSO_URL: 'libsql://d.turso.io', TURSO_TOKEN: 't', RENDER_EXTERNAL_URL: 'https://a.onrender.com' }));
 });
 
-test('Supabase Storage uses the new secret key for apikey and legacy JWT for Authorization', () => {
+test('Supabase Storage accepts the new secret key name and the legacy service-role name, and validates both', () => {
+  const jwt = role => ['{"alg":"HS256","typ":"JWT"}', JSON.stringify({ role, iss: 'supabase' })].map(x => Buffer.from(x).toString('base64url')).join('.') + '.c2lnbmF0dXJlLXRlc3Qtb25seQ';
   const base = { SUPABASE_URL: 'https://uvlmlbowspuacfwohaci.supabase.co' };
-  const newer = loadConfig({
-    ...base,
-    SUPABASE_SECRET_KEY: 'sb_secret_example',
-    SUPABASE_SERVICE_ROLE_KEY: 'legacy-jwt-example'
-  });
-  assert.equal(newer.supabaseApiKey, 'sb_secret_example');
-  assert.equal(newer.supabaseServiceRoleKey, 'legacy-jwt-example');
-
-  const legacy = loadConfig({
-    ...base,
-    SUPABASE_SERVICE_ROLE_KEY: 'legacy-jwt-example'
-  });
-  assert.equal(legacy.supabaseApiKey, 'legacy-jwt-example');
-  assert.equal(legacy.supabaseServiceRoleKey, 'legacy-jwt-example');
-
-  assert.throws(() => loadConfig({
-    ...base,
-    SUPABASE_SECRET_KEY: 'sb_secret_example'
-  }), /SUPABASE_SERVICE_ROLE_KEY/);
-
+  const newer = loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key' });
+  assert.equal(newer.supabaseKey, 'sb_secret_TEST_ONLY_not_a_real_key');
+  assert.equal(newer.supabaseBucket, 'loki-feast-creator');
+  const legacyJwt = jwt('service_role');
+  assert.equal(loadConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: legacyJwt }).supabaseKey, legacyJwt);
+  // the new name wins when both are set
+  assert.equal(loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key', SUPABASE_SERVICE_ROLE_KEY: legacyJwt }).supabaseKey, 'sb_secret_TEST_ONLY_not_a_real_key');
+  assert.equal(loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key', SUPABASE_BUCKET: 'my-bucket' }).supabaseBucket, 'my-bucket');
   assert.throws(() => loadConfig({ ...base }), /SUPABASE_SECRET_KEY/);
+  assert.throws(() => loadConfig({ SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key' }), /configured together/);
+});
+
+test('an unusable Supabase credential is refused at start-up and never echoed', () => {
+  const jwt = role => ['{"alg":"HS256"}', JSON.stringify({ role })].map(x => Buffer.from(x).toString('base64url')).join('.') + '.c2lnbmF0dXJlLXRlc3Qtb25seQ';
+  const base = { SUPABASE_URL: 'https://uvlmlbowspuacfwohaci.supabase.co' };
+  const bad = {
+    publishable: 'sb_publishable_TEST_ONLY_not_a_real_key',
+    anon: jwt('anon'),
+    authenticated: jwt('authenticated'),
+    typo: 'not-a-supabase-key-at-all',
+    truncated: 'sb_secret_x'
+  };
+  for (const [name, value] of Object.entries(bad)) {
+    assert.throws(() => loadConfig({ ...base, SUPABASE_SECRET_KEY: value }), e => /SUPABASE_SECRET_KEY cannot be used/.test(e.message) && !e.message.includes(value), name);
+  }
+  assert.throws(() => loadConfig({ ...base, SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key', SUPABASE_BUCKET: '../x' }), /SUPABASE_BUCKET/);
+  assert.throws(() => loadConfig({ SUPABASE_URL: 'http://uvlmlbowspuacfwohaci.supabase.co', SUPABASE_SECRET_KEY: 'sb_secret_TEST_ONLY_not_a_real_key' }), /HTTPS/);
 });
 
 test('BASE_URL accepts only a clean HTTP(S) origin', () => {

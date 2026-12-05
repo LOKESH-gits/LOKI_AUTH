@@ -4,8 +4,17 @@ const S = require('./security');
 const { HttpError, validate, norm, str } = require('./validation');
 const { HOUR } = require('./services');
 const Feast = require('./feast');
+const { createStorage, StorageError, KEY_RE } = require('./storage');
+const { inspectJpeg } = require('./jpeg');
+const SELFTEST_JPEG = require('./selftest-image');
 
-function createRoutes({ db, cfg, svc, mail }) {
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024;          // matches feast_media_grants.max_bytes (CHECK <= 2097152) and the browser's re-encode target
+const ORPHAN_MIN_AGE_MS = 10 * 60 * 1000;          // an uploaded-but-not-yet-saved photo is never swept before this age
+
+function createRoutes({ db, cfg, svc, mail, logger = console }) {
+  // Durable image storage (Supabase). Null when it is not configured; every media route then answers 503 instead of failing half way.
+  const storage = cfg.supabaseUrl && cfg.supabaseKey ? createStorage({ url: cfg.supabaseUrl, key: cfg.supabaseKey, bucket: cfg.supabaseBucket }) : null;
+  const logStorage = (what, e) => logger.error('Storage ' + what + ': ' + (e instanceof StorageError ? e.message : 'unexpected error')); // status only: never bodies, keys or URLs
   const routes = [];
   const add = (method, path, handler, opts = {}) => routes.push({ method, parts: path.split('/'), handler, ...opts });
   const ok = (message, data = {}, status = 200) => ({ status, body: { success: true, message, data } });
@@ -418,6 +427,19 @@ add('DELETE', '/api/feast/collections/:id', async ctx => {
 
 add('PUT', '/api/feast/profile', async ctx => {
   const content = Feast.profile(ctx.body.profile);
+  const row = await db.get('SELECT content_json FROM feast_creator_profiles WHERE creator_id=?', [ctx.user.id]);
+  let previous = ''; try { previous = row ? String(JSON.parse(row.content_json).photo || '') : ''; } catch { previous = ''; }
+
+  // The About photo is only ever a picture this creator uploaded through this server (or nothing, or the value already saved).
+  // A free-form address is refused: it would let anyone who controls that host see every visitor of the About page.
+  const changed = content.photo !== previous;
+  if (changed && content.photo) {
+    const key = storage && storage.ownedKey(content.photo, ctx.user.id);
+    if (!key) throw new HttpError(422, 'PHOTO_NOT_ALLOWED', 'Upload the photo from your gallery; links to other websites are not accepted.', { photo: 'Use the Upload photo button.' });
+    let seen; try { seen = await storage.readPublic(key); } catch (e) { logStorage('check', e); throw new HttpError(502, 'MEDIA_STORAGE_UNAVAILABLE', 'Photo storage could not be reached. Please try again.'); }
+    if (seen.status !== 200 || !/^image\/jpeg/i.test(seen.type)) throw new HttpError(422, 'PHOTO_NOT_FOUND', 'That photo is no longer in storage. Choose it again and upload it.', { photo: 'Upload the photo again.' });
+  }
+
   await db.run(
     `INSERT INTO feast_creator_profiles(creator_id,content_json,updated_at)
      VALUES(?,?,?)
@@ -426,12 +448,33 @@ add('PUT', '/api/feast/profile', async ctx => {
        updated_at=excluded.updated_at`,
     [ctx.user.id, JSON.stringify(content), Date.now()]
   );
+
+  // After the save succeeded: remove the picture that was replaced or removed, then sweep any abandoned uploads. Best effort and off the
+  // request path; a failure only leaves a file behind that the next save sweeps up.
+  if (storage) {
+    const keep = storage.ownedKey(content.photo, ctx.user.id);
+    const old = changed ? storage.ownedKey(previous, ctx.user.id) : null;
+    ctx.background((async () => {
+      // 1. the picture that was just replaced or removed, by name (does not depend on listing working)
+      if (old && old !== keep) { try { await storage.remove([old]); } catch (e) { logStorage('cleanup-old', e); } }
+      // 2. anything abandoned in this creator's folder: only our own uuid.jpg files, never the live photo, never anything younger than 10 minutes
+      try {
+        const prefix = 'creator/' + ctx.user.id + '/', now = Date.now(), doomed = [];
+        for (const f of await storage.list(prefix)) {
+          const k = prefix + f.name;
+          if (k !== keep && k !== old && KEY_RE.test(k) && f.createdAt && now - f.createdAt > ORPHAN_MIN_AGE_MS) doomed.push(k);
+        }
+        await storage.remove(doomed);
+      } catch (e) { logStorage('cleanup-sweep', e); }
+    })());
+  }
   return ok('Creator profile saved.', { profile: content });
 }, { creator: true, maxBodyBytes: 131072 });
 
 // Creator identity is read from the authenticated database session, never from client input.
   add('GET', '/api/creator/me', async ctx => ok('Creator access confirmed.', {
-    creator: { id: ctx.user.id, username: ctx.user.username, role: ctx.user.role }
+    creator: { id: ctx.user.id, username: ctx.user.username, role: ctx.user.role },
+    media: { configured: !!storage }
   }), { creator: true });
 
   add('GET', '/api/profile', async ctx => ok('Profile.', { user: await publicUser(ctx.user.id) }), { auth: true });
@@ -528,6 +571,7 @@ add('PUT', '/api/feast/profile', async ctx => {
     if (!['upload', 'delete'].includes(action)) {
       throw new HttpError(422, 'INVALID_MEDIA_ACTION', 'Choose a valid media action.');
     }
+    await svc.rateLimit('media-grant', ctx.user.id, 30, HOUR);
 
     const maxBytes = action === 'upload' ? 2 * 1024 * 1024 : 1;
     let mediaKey;
@@ -596,25 +640,27 @@ add('PUT', '/api/feast/profile', async ctx => {
     return ok('Media authorization accepted.');
   }, { creator: true, maxBodyBytes: 4096 });
 
-  // Upload profile media through the trusted backend. The Supabase secret key never reaches the browser.
+  // Upload profile media through the trusted backend. The Supabase secret key never reaches the browser, and nothing is written to this
+  // server's disk: the picture goes straight from memory to Supabase Storage.
   add('POST', '/api/feast/media/upload', async ctx => {
-    if (!cfg.supabaseUrl || !cfg.supabaseServiceRoleKey) {
-      throw new HttpError(503, 'MEDIA_STORAGE_NOT_CONFIGURED', 'Creator photo storage is not configured yet.');
-    }
+    if (!storage) throw new HttpError(503, 'MEDIA_STORAGE_NOT_CONFIGURED', 'Creator photo storage is not configured yet.');
+    await svc.rateLimit('media-upload', ctx.user.id, 10, 10 * 60e3);
     const token = String(ctx.body?.token || '');
     const mediaKey = String(ctx.body?.mediaKey || '');
     const contentType = String(ctx.body?.contentType || '');
     const imageBase64 = String(ctx.body?.imageBase64 || '');
-    if (contentType !== 'image/jpeg' || !/^creator\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.jpg$/.test(mediaKey) ||
+    const owner = KEY_RE.exec(mediaKey);
+    if (contentType !== 'image/jpeg' || !owner || owner[1] !== ctx.user.id || token.length < 32 || token.length > 128 ||
         imageBase64.length > 2_800_000 || !/^[A-Za-z0-9+/]*={0,2}$/.test(imageBase64)) {
       throw new HttpError(422, 'INVALID_MEDIA', 'Choose a valid JPEG image smaller than 2 MB.');
     }
     const bytes = Buffer.from(imageBase64, 'base64');
-    if (!bytes.length || bytes.length > 2 * 1024 * 1024 ||
-        bytes.toString('base64').replace(/=+$/, '') !== imageBase64.replace(/=+$/, '') ||
-        bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
-      throw new HttpError(422, 'INVALID_MEDIA', 'The selected file is not a valid JPEG image.');
+    if (!bytes.length || bytes.length > MAX_PHOTO_BYTES || bytes.toString('base64').replace(/=+$/, '') !== imageBase64.replace(/=+$/, '')) {
+      throw new HttpError(422, 'INVALID_MEDIA', 'Choose a valid JPEG image smaller than 2 MB.');
     }
+    try { inspectJpeg(bytes); } catch { throw new HttpError(422, 'INVALID_MEDIA', 'The selected file is not a valid JPEG image.'); }
+
+    // The single-use grant is spent only after every check above passed, and before anything is sent to Supabase.
     const [consumed] = await db.tx([[
       `UPDATE feast_media_grants SET consumed_at = ?
        WHERE token_hash = ? AND creator_id = ? AND action = 'upload'
@@ -626,27 +672,32 @@ add('PUT', '/api/feast/profile', async ctx => {
     if (!consumed || consumed.length !== 1) {
       throw new HttpError(403, 'INVALID_MEDIA_GRANT', 'The photo upload authorization is invalid or expired.');
     }
-    const endpoint = cfg.supabaseUrl + '/storage/v1/object/loki-feast-creator/' + mediaKey.split('/').map(encodeURIComponent).join('/');
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        apikey: cfg.supabaseApiKey,
-        Authorization: 'Bearer ' + cfg.supabaseServiceRoleKey,
-        'Content-Type': 'image/jpeg',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'x-upsert': 'false'
-      },
-      body: bytes
-    });
-    if (!response.ok) {
-      await response.text().catch(() => '');
-      throw new HttpError(502, 'MEDIA_UPLOAD_FAILED', 'Supabase could not store the photo. Please try again.');
+    try { await storage.upload(mediaKey, bytes); }
+    catch (e) {
+      logStorage('upload', e);
+      throw new HttpError(502, 'MEDIA_UPLOAD_FAILED', 'Photo storage could not save the picture. Please try again.');
     }
-    const publicUrl = cfg.supabaseUrl + '/storage/v1/object/public/loki-feast-creator/' +
-      mediaKey.split('/').map(encodeURIComponent).join('/');
-    return ok('Creator photo uploaded.', { photo: publicUrl, mediaKey });
+    return ok('Creator photo uploaded.', { photo: storage.publicUrl(mediaKey), mediaKey });
   }, { creator: true, maxBodyBytes: 3 * 1024 * 1024 });
 
+  // Creator-only: proves that Storage really accepts this server's credential. A healthy /api/health says nothing about Storage.
+  add('POST', '/api/feast/media/selftest', async ctx => {
+    if (!storage) throw new HttpError(503, 'MEDIA_STORAGE_NOT_CONFIGURED', 'Creator photo storage is not configured yet.');
+    await svc.rateLimit('media-selftest', ctx.user.id, 5, HOUR);
+    const key = storage.newMediaKey(ctx.user.id), steps = [];
+    const run = async (name, fn) => {
+      try { const detail = await fn(); steps.push({ step: name, ok: detail.ok !== false, ...detail }); return detail.ok !== false; }
+      catch (e) { logStorage(name, e); steps.push({ step: name, ok: false, status: e instanceof StorageError ? e.status : 0 }); return false; }
+    };
+    let uploaded = false;
+    if (await run('upload', async () => { await storage.upload(key, SELFTEST_JPEG); uploaded = true; return {}; })) {
+      await run('public-read', async () => { const r = await storage.readPublic(key); return { ok: r.status === 200 && /^image\/jpeg/i.test(r.type), status: r.status, contentType: r.type }; });
+    }
+    if (uploaded) await run('delete', async () => { await storage.remove([key]); return {}; });
+    const good = steps.length === 3 && steps.every(x => x.ok);
+    return ok(good ? 'Photo storage works: upload, public read and delete all succeeded.' : 'Photo storage check failed. See the failing step.',
+      { configured: true, keyKind: storage.keyKind, bucket: storage.bucket, ok: good, steps });
+  }, { creator: true, maxBodyBytes: 1024 });
 
   return function match(method, pathname) {
     const parts = pathname.split('/');

@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { classifyKey, DEFAULT_BUCKET } = require('./storage');
 
 function loadConfig(env = process.env) {
   const production = env.NODE_ENV === 'production';
@@ -17,9 +18,9 @@ function loadConfig(env = process.env) {
     emailProvider: env.EMAIL_PROVIDER || 'none',
     emailFrom: env.EMAIL_FROM || '', resendKey: env.RESEND_API_KEY || '',
     supabaseUrl: String(env.SUPABASE_URL || '').replace(/\/+$/, ''),
-    // The new secret key is the apikey; the legacy service-role JWT is the Bearer token.
-    supabaseApiKey: env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '',
-    supabaseServiceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY || '',
+    // SUPABASE_SECRET_KEY takes the newer sb_secret_ key (or a legacy service_role JWT); the legacy variable name is still read.
+    supabaseKey: env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '',
+    supabaseBucket: env.SUPABASE_BUCKET || DEFAULT_BUCKET,
     outboxPath: env.OUTBOX_PATH || 'data/outbox.log',
     trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY === 'true' : production,
   };
@@ -59,8 +60,9 @@ function loadConfig(env = process.env) {
   if (cfg.dbDriver === 'turso' && (!cfg.tursoUrl || !cfg.tursoToken)) errors.push('TURSO_URL and TURSO_TOKEN are required');
   if (!['none', 'resend', 'file'].includes(cfg.emailProvider)) errors.push('EMAIL_PROVIDER must be none, resend or file');
   if (cfg.emailProvider === 'resend' && (!cfg.resendKey || !cfg.emailFrom)) errors.push('RESEND_API_KEY and EMAIL_FROM are required');
-  if (!!cfg.supabaseUrl !== !!cfg.supabaseApiKey) errors.push('SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be configured together');
-  if (cfg.supabaseUrl && !cfg.supabaseServiceRoleKey) errors.push('SUPABASE_SERVICE_ROLE_KEY is required for Supabase Storage Authorization');
+  if (!!cfg.supabaseUrl !== !!cfg.supabaseKey) errors.push('SUPABASE_URL and SUPABASE_SECRET_KEY (or legacy SUPABASE_SERVICE_ROLE_KEY) must be configured together');
+  if (cfg.supabaseKey) { const k = classifyKey(cfg.supabaseKey); if (k.error) errors.push('SUPABASE_SECRET_KEY cannot be used: ' + k.error); } // never echoes the value
+  if (!/^[a-z0-9][a-z0-9._-]{1,62}$/.test(cfg.supabaseBucket)) errors.push('SUPABASE_BUCKET is not a valid bucket name');
   if (cfg.supabaseUrl) {
     try { const u = new URL(cfg.supabaseUrl); if (u.protocol !== 'https:' || u.pathname !== '/' || u.search || u.hash) throw new Error(); }
     catch { errors.push('SUPABASE_URL must be an HTTPS project origin'); }

@@ -20,7 +20,7 @@ const TYPES = { '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg
 
 function createApp({ db, cfg, logger = console }) {
   const svc = createServices(db, cfg), mail = createMailer(cfg), pending = new Set();
-  const match = createRoutes({ db, cfg, svc, mail });
+  const match = createRoutes({ db, cfg, svc, mail, logger });
   const trustedOrigins = new Set(cfg.trustedOrigins || [new URL(cfg.baseUrl).origin]);
   const pub = path.join(__dirname, '..', 'public');
   // Allow-list loaded at startup: request paths never touch the filesystem (no traversal, no dotfiles).
@@ -95,6 +95,7 @@ function createApp({ db, cfg, logger = console }) {
       if (!known) logger.error(`Internal error on ${req.method} ${pathname.replace(/[0-9a-f-]{36}/g, ':id')} (${e.name})`); // no messages, bodies or secrets
       if (known && ['UNAUTHENTICATED', 'SESSION_EXPIRED'].includes(e.code)) setCookies.push(cookie('la_sid', '', 0));
       if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
+      if (e.status === 413) res.setHeader('Connection', 'close'); // the unread request body must not poison a reused connection
       flush();
       send(res, known ? e.status : 500, 'application/json', JSON.stringify({ success: false,
         message: known ? e.message : 'Something went wrong. Please try again.', error: { code: known ? e.code : 'INTERNAL', fields: e.fields } }));

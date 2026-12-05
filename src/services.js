@@ -105,6 +105,7 @@ function createServices(db, cfg) {
       ['DELETE FROM email_verification_tokens WHERE expires_at<=?', [t]],
       ['DELETE FROM password_reset_tokens WHERE expires_at<=?', [t]],
       ['DELETE FROM rate_limits WHERE reset_at<=?', [t]],
+      ['DELETE FROM feast_media_grants WHERE expires_at<=?', [t - DAY]], // single-use grants live 90 s; keep a day for investigation, then drop
     ]);
   }
   return { rateLimit, log, verifyChain, newSession, authenticate, startDemo, cleanup };
